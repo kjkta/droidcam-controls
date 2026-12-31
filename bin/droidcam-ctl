@@ -1,0 +1,2078 @@
+#!/usr/bin/env python3
+"""Control, live camera command, and status helper for DroidCam on Omarchy."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+EXTRA_PATH_DIRS = (
+    "/opt/android-sdk/platform-tools",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+)
+MAX_TEXT_LEN = 200
+MIN_SAMPLE_DT = 0.25
+MAX_SAMPLE_DT = 20.0
+LIVE_BPS_THRESHOLD = 4096
+
+VALID_MODES = ("adb", "ip", "listen", "ios")
+VALID_RESOLUTIONS = ("640x480", "1280x720", "1920x1080")
+LIVE_COMMANDS: dict[str, bytes] = {
+    "zoom_in": b"+\n",
+    "zoom_out": b"-\n",
+    "autofocus": b"A\n",
+    "flash": b"L\n",
+    "hflip": b"M\n",
+    "vflip": b"V\n",
+}
+
+# DroidCam OBS HTTP remote API (separate connections to port 4747).
+# Classic droidcam-cli sends CMD /v1/ctl?<code> on the video socket, which
+# DroidCam OBS ignores; zoom/focus/flash use HTTP on OBS and FIFO on classic.
+ZOOM_STEP = 0.2
+WB_MODES: tuple[str, ...] = (
+    "auto",
+    "incandescent",
+    "warm-fluorescent",
+    "twilight",
+    "fluorescent",
+    "daylight",
+    "cloudy-daylight",
+    "shade",
+)
+WB_MODE_ALIASES = {
+    "cloudy": 6,
+    "tungsten": 1,
+    "fluorescent-warm": 2,
+}
+WB_PRESET_COMMANDS: dict[str, int] = {
+    "wb_auto": 0,
+    "wb_incandescent": 1,
+    "wb_warm_fluorescent": 2,
+    "wb_twilight": 3,
+    "wb_fluorescent": 4,
+    "wb_daylight": 5,
+    "wb_cloudy": 6,
+    "wb_shade": 7,
+}
+FOCUS_MODES = ("normal", "macro", "continuous", "infinity")
+FOCUS_MODE_ALIASES = {"af": 0, "af-c": 2, "afc": 2, "continuous-autofocus": 2}
+HTTP_ONLY_COMMANDS = ("zoom_reset", "switch_camera", "exposure_lock", "wb_lock", "mic_mute")
+HTTP_ONLY_COMMAND_SET = frozenset(HTTP_ONLY_COMMANDS) | frozenset(WB_PRESET_COMMANDS) | frozenset(
+    {"wb_mode", "focus_mode", "zoom_to"}
+)
+UI_COMMANDS: tuple[str, ...] = tuple(
+    sorted(set(LIVE_COMMANDS) | set(HTTP_ONLY_COMMANDS) | set(WB_PRESET_COMMANDS))
+)
+ALL_COMMANDS: tuple[str, ...] = tuple(sorted(set(UI_COMMANDS) | {"wb_mode", "focus_mode", "zoom_to"}))
+
+PHONE_HTTP_TIMEOUT = 0.5
+CMD_HTTP_TIMEOUT = 2.0
+PHONE_API_NEG_CACHE_SEC = 10.0
+BATTERY_CACHE_SEC = 45.0
+BATTERY_MAX_AGE_SEC = 180.0
+CAMERA_LIST_CACHE_SEC = 60.0
+FIFO_CMD_SETTLE_SEC = 0.04
+
+# Android stall auto-recovery (2A): conservative, cooldown-bound, never fights systemd.
+STALL_MIN_DURATION_SEC = 45.0
+STALL_COOLDOWN_SEC = 300.0
+STALL_WINDOW_SEC = 1800.0
+STALL_MAX_ATTEMPTS = 3
+STALL_RECOVERY_MODES = ("adb", "ip")
+
+# Well-known Android vendor USB IDs (used for `lsusb` detection when ADB is idle).
+ANDROID_USB_VENDORS = frozenset(
+    {
+        "18d1",  # Google
+        "04e8",  # Samsung
+        "2717",  # Xiaomi / Redmi / POCO
+        "22d9",  # OPPO / Realme
+        "2a70",  # OnePlus
+        "2d95",  # vivo / iQOO
+        "12d1",  # Huawei / Honor
+        "22b8",  # Motorola
+        "0fce",  # Sony
+        "2b24",  # Nothing
+        "0b05",  # ASUS
+        "1004",  # LG
+        "19d2",  # ZTE / nubia
+    }
+)
+
+PRO_REQUIRED_MSG = "This control requires DroidCam OBS Pro (upgrade in the phone app to unlock it)"
+STREAM_STOPPED_MSG = "Phone camera stream is stopped — open DroidCam OBS and start streaming"
+HTTP_UNREACHABLE_MSG = "Could not reach phone HTTP control port — check USB tunnel / Wi-Fi and open DroidCam"
+
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9_.@-]+\.service$")
+VIDEO_DEV_RE = re.compile(r"^/dev/video[0-9]+$")
+SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]]{1,128}$")
+RESOLUTION_RE = re.compile(r"^\d{3,4}x\d{3,4}$")
+HTTP_PATH_RE = re.compile(r"^/[A-Za-z0-9/._-]{1,200}$")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "adb",
+    "host": "",
+    "port": 4747,
+    "serial": "",
+    "resolution": "1920x1080",
+    "audio": False,
+    "hflip": False,
+    "vflip": False,
+    "videoDevice": "/dev/video0",
+    "serviceName": "droidcam.service",
+    "autoRecover": True,
+}
+
+
+def sanitize_text(value: str, max_len: int = MAX_TEXT_LEN) -> str:
+    """Strip control characters and collapse whitespace for safe plain-text display."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def validate_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate and normalize DroidCam configuration with strict bounds and regexes."""
+    src = raw if isinstance(raw, dict) else {}
+    cfg = dict(DEFAULT_CONFIG)
+
+    mode = str(src.get("mode", cfg["mode"])).strip().lower()
+    if mode in VALID_MODES:
+        cfg["mode"] = mode
+
+    host = str(src.get("host", "")).strip()
+    cfg["host"] = host if (host and HOST_RE.match(host)) else ""
+
+    try:
+        port = int(src.get("port", cfg["port"]))
+    except (TypeError, ValueError):
+        port = int(DEFAULT_CONFIG["port"])
+    cfg["port"] = port if 1 <= port <= 65535 else int(DEFAULT_CONFIG["port"])
+
+    serial = str(src.get("serial", "")).strip()
+    cfg["serial"] = serial if (serial and SERIAL_RE.match(serial)) else ""
+
+    resolution = str(src.get("resolution", cfg["resolution"])).strip()
+    if resolution in VALID_RESOLUTIONS or RESOLUTION_RE.match(resolution):
+        cfg["resolution"] = resolution
+
+    cfg["audio"] = bool(src.get("audio", False))
+    cfg["hflip"] = bool(src.get("hflip", False))
+    cfg["vflip"] = bool(src.get("vflip", False))
+
+    dev = str(src.get("videoDevice", cfg["videoDevice"])).strip()
+    if VIDEO_DEV_RE.match(dev):
+        cfg["videoDevice"] = dev
+
+    svc = str(src.get("serviceName", cfg["serviceName"])).strip()
+    if SERVICE_NAME_RE.match(svc):
+        cfg["serviceName"] = svc
+
+    cfg["autoRecover"] = bool(src.get("autoRecover", cfg["autoRecover"]))
+
+    return cfg
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "droidcam-controls"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def load_config() -> dict[str, Any]:
+    path = config_path()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return validate_config(raw if isinstance(raw, dict) else None)
+    except (OSError, json.JSONDecodeError):
+        return dict(DEFAULT_CONFIG)
+
+
+def save_config(raw: dict[str, Any]) -> dict[str, Any]:
+    cfg = validate_config(raw)
+    cdir = config_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".config-", dir=str(cdir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, config_path())
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return cfg
+
+
+def runtime_dir() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime and os.path.isdir(runtime):
+        return Path(runtime)
+    return Path(tempfile.gettempdir())
+
+
+def unit_slug(service_name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", service_name)[:48]
+
+
+def state_cache_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.io.json"
+
+
+def control_fifo_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.fifo"
+
+
+def phone_cache_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.phone.json"
+
+
+def flip_state_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.flips.json"
+
+
+def command_lock_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.lock"
+
+
+def recovery_state_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.recovery.json"
+
+
+def recovery_lock_path(service_name: str) -> Path:
+    return runtime_dir() / f"droidcam-ctl-{unit_slug(service_name)}-{os.getuid()}.recovery.lock"
+
+
+@contextmanager
+def command_lock(service_name: str):
+    """Serialize live control commands so rapid clicks never overwrite each other."""
+    fd = os.open(str(command_lock_path(service_name)), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def load_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".droidcam-phone-", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def build_env(cfg: dict[str, Any] | None = None) -> dict[str, str]:
+    env = os.environ.copy()
+    current = env.get("PATH", "")
+    parts = [p for p in current.split(":") if p]
+    for extra in reversed(EXTRA_PATH_DIRS):
+        if extra not in parts and os.path.isdir(extra):
+            parts.insert(0, extra)
+    env["PATH"] = ":".join(parts)
+    if cfg and cfg.get("mode") == "adb" and cfg.get("serial"):
+        env["ANDROID_SERIAL"] = str(cfg["serial"])
+    return env
+
+
+def build_droidcam_args(cli: str, cfg: dict[str, Any], enable_controls: bool = True) -> list[str]:
+    """Build exact validated argv for droidcam-cli from config."""
+    c = validate_config(cfg)
+    args = [cli, "-v"]
+    if c["audio"]:
+        args.append("-a")
+    if c["hflip"]:
+        args.append("-hflip")
+    if c["vflip"]:
+        args.append("-vflip")
+    if not enable_controls:
+        args.append("-nocontrols")
+    args.append(f"-size={c['resolution']}")
+    args.append(f"-dev={c['videoDevice']}")
+
+    mode = c["mode"]
+    port = str(c["port"])
+    if mode == "adb":
+        args.extend(["adb", port])
+    elif mode == "ios":
+        args.extend(["ios", port])
+    elif mode == "listen":
+        args.extend(["-l", port])
+    elif mode == "ip":
+        if not c["host"]:
+            raise ValueError("IP mode requires a phone IP address or hostname.")
+        args.extend([c["host"], port])
+    return args
+
+
+def find_adb() -> str | None:
+    env = build_env()
+    adb = shutil.which("adb", path=env["PATH"])
+    if adb:
+        return adb
+    candidate = "/opt/android-sdk/platform-tools/adb"
+    return candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+
+
+def find_droidcam_cli() -> str | None:
+    env = build_env()
+    cli = shutil.which("droidcam-cli", path=env["PATH"])
+    if cli:
+        return cli
+    candidate = "/usr/bin/droidcam-cli"
+    return candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+
+
+def run_cmd(args: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        args,
+        env=build_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def adb_daemon_running() -> bool:
+    """Check if adb server is already listening on tcp:5037 without spawning it."""
+    try:
+        with socket.create_connection(("127.0.0.1", 5037), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def parse_systemd_show(output: str) -> dict[str, Any]:
+    data: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            data[k.strip()] = v.strip()
+    try:
+        main_pid = int(data.get("MainPID", "0") or "0")
+    except ValueError:
+        main_pid = 0
+    try:
+        exec_status = int(data.get("ExecMainStatus", "0") or "0")
+    except ValueError:
+        exec_status = 0
+    return {
+        "activeState": sanitize_text(data.get("ActiveState", "unknown"), 32) or "unknown",
+        "subState": sanitize_text(data.get("SubState", "unknown"), 32) or "unknown",
+        "mainPid": max(0, main_pid),
+        "result": sanitize_text(data.get("Result", ""), 48),
+        "execMainStatus": exec_status,
+    }
+
+
+def get_service_status(service_name: str) -> dict[str, Any]:
+    try:
+        res = run_cmd(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                service_name,
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "MainPID",
+                "-p",
+                "Result",
+                "-p",
+                "ExecMainStatus",
+            ],
+            timeout=3.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {
+            "activeState": "unknown",
+            "subState": "unknown",
+            "mainPid": 0,
+            "result": "",
+            "execMainStatus": 0,
+        }
+    return parse_systemd_show(res.stdout)
+
+
+def parse_lsusb(output: str) -> tuple[bool, str]:
+    """Return (found, label) for Android phones visible on USB (Google and major OEMs)."""
+    generic = re.compile(
+        r"ID\s+([0-9a-fA-F]{4}):[0-9a-fA-F]{4}\s+(.*(?:Pixel|Nexus|Android).*)",
+        re.IGNORECASE,
+    )
+    for line in output.splitlines():
+        for m in re.finditer(r"ID\s+([0-9a-fA-F]{4}):[0-9a-fA-F]{4}\s+(.+)", line):
+            vid, label = m.group(1).lower(), sanitize_text(m.group(2), 64)
+            if vid in ANDROID_USB_VENDORS and label:
+                return True, label
+        gm = generic.search(line)
+        if gm:
+            return True, sanitize_text(gm.group(2), 64)
+    return False, ""
+
+
+def get_lsusb_info() -> tuple[bool, str]:
+    lsusb = shutil.which("lsusb", path=build_env()["PATH"])
+    if not lsusb:
+        return False, ""
+    try:
+        res = run_cmd([lsusb], timeout=2.0)
+        return parse_lsusb(res.stdout)
+    except (OSError, subprocess.TimeoutExpired):
+        return False, ""
+
+
+def parse_adb_devices(output: str, preferred_serial: str = "") -> dict[str, str]:
+    """Parse `adb devices -l` into device status, preferring `preferred_serial` if given."""
+    devices: list[dict[str, str]] = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("List of devices") or line.startswith("*"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        serial, state = parts[0], parts[1]
+        model = ""
+        for token in parts[2:]:
+            if token.startswith("model:"):
+                model = token.split(":", 1)[1].replace("_", " ")
+                break
+        devices.append(
+            {
+                "serial": sanitize_text(serial, 48),
+                "state": sanitize_text(state, 24),
+                "model": sanitize_text(model, 48),
+            }
+        )
+    if not devices:
+        return {"adbState": "none", "serial": "", "model": ""}
+    if preferred_serial:
+        for d in devices:
+            if d["serial"] == preferred_serial:
+                return {"adbState": d["state"], "serial": d["serial"], "model": d["model"]}
+        return {"adbState": "none", "serial": "", "model": ""}
+    for d in devices:
+        if d["state"] == "device":
+            return {"adbState": "device", "serial": d["serial"], "model": d["model"]}
+    first = devices[0]
+    return {"adbState": first["state"], "serial": first["serial"], "model": first["model"]}
+
+
+def parse_adb_forwards(output: str, port: int = 4747, serial: str = "") -> bool:
+    needle = f"tcp:{port}"
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == needle and parts[2] == needle:
+            if not serial or parts[0] == serial:
+                return True
+    return False
+
+
+def get_adb_info(cfg: dict[str, Any], allow_start_daemon: bool = False) -> dict[str, Any]:
+    adb = find_adb()
+    if not adb:
+        return {
+            "adbAvailable": False,
+            "adbState": "missing",
+            "serial": "",
+            "model": "",
+            "tunnelForwarded": False,
+        }
+    if not allow_start_daemon and not adb_daemon_running():
+        return {
+            "adbAvailable": True,
+            "adbState": "daemon_stopped",
+            "serial": "",
+            "model": "",
+            "tunnelForwarded": False,
+        }
+    try:
+        dev_res = run_cmd([adb, "devices", "-l"], timeout=4.0)
+        info = parse_adb_devices(dev_res.stdout, preferred_serial=str(cfg.get("serial", "")))
+        fwd_res = run_cmd([adb, "forward", "--list"], timeout=3.0)
+        forwarded = parse_adb_forwards(
+            fwd_res.stdout,
+            port=int(cfg.get("port", 4747)),
+            serial=info["serial"],
+        )
+        return {
+            "adbAvailable": True,
+            "adbState": info["adbState"],
+            "serial": info["serial"],
+            "model": info["model"],
+            "tunnelForwarded": forwarded,
+        }
+    except (OSError, subprocess.TimeoutExpired):
+        return {
+            "adbAvailable": True,
+            "adbState": "error",
+            "serial": "",
+            "model": "",
+            "tunnelForwarded": False,
+        }
+
+
+def read_proc_io(pid: int) -> tuple[int, int] | None:
+    if pid <= 0:
+        return None
+    try:
+        text = Path(f"/proc/{pid}/io").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    rchar = None
+    wchar = None
+    for line in text.splitlines():
+        if line.startswith("rchar:"):
+            try:
+                rchar = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif line.startswith("wchar:"):
+            try:
+                wchar = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+    if rchar is None or wchar is None:
+        return None
+    return rchar, wchar
+
+
+def load_io_cache(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def save_io_cache(path: Path, sample: dict[str, Any]) -> None:
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".droidcam-io-", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(sample, fh)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def compute_throughput(
+    pid: int,
+    now: float,
+    current_io: tuple[int, int] | None,
+    cached: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if pid <= 0 or current_io is None:
+        return {
+            "active": False,
+            "measuring": False,
+            "bytesPerSec": 0,
+            "readBytesPerSec": 0,
+            "writeBytesPerSec": 0,
+            "readBytes": 0,
+            "writeBytes": 0,
+        }
+    rchar, wchar = current_io
+    if not cached or int(cached.get("pid", -1)) != pid:
+        return {
+            "active": False,
+            "measuring": True,
+            "bytesPerSec": 0,
+            "readBytesPerSec": 0,
+            "writeBytesPerSec": 0,
+            "readBytes": rchar,
+            "writeBytes": wchar,
+        }
+    try:
+        dt = now - float(cached.get("ts", 0.0))
+        prev_r = int(cached.get("rchar", 0))
+        prev_w = int(cached.get("wchar", 0))
+    except (TypeError, ValueError):
+        return {
+            "active": False,
+            "measuring": True,
+            "bytesPerSec": 0,
+            "readBytesPerSec": 0,
+            "writeBytesPerSec": 0,
+            "readBytes": rchar,
+            "writeBytes": wchar,
+        }
+    if dt < MIN_SAMPLE_DT or dt > MAX_SAMPLE_DT or rchar < prev_r or wchar < prev_w:
+        if 0 <= dt < MIN_SAMPLE_DT:
+            prev_bps = int(cached.get("lastBps", 0) or 0)
+            prev_rbps = int(cached.get("lastReadBps", 0) or 0)
+            prev_wbps = int(cached.get("lastWriteBps", 0) or 0)
+            return {
+                "active": prev_rbps >= LIVE_BPS_THRESHOLD or prev_wbps >= LIVE_BPS_THRESHOLD,
+                "measuring": bool(cached.get("lastMeasuring", True)),
+                "bytesPerSec": prev_bps,
+                "readBytesPerSec": prev_rbps,
+                "writeBytesPerSec": prev_wbps,
+                "readBytes": rchar,
+                "writeBytes": wchar,
+            }
+        return {
+            "active": False,
+            "measuring": True,
+            "bytesPerSec": 0,
+            "readBytesPerSec": 0,
+            "writeBytesPerSec": 0,
+            "readBytes": rchar,
+            "writeBytes": wchar,
+        }
+    read_bps = int((rchar - prev_r) / dt)
+    write_bps = int((wchar - prev_w) / dt)
+    total_bps = max(read_bps, write_bps)
+    active = read_bps >= LIVE_BPS_THRESHOLD or write_bps >= LIVE_BPS_THRESHOLD
+    return {
+        "active": active,
+        "measuring": False,
+        "bytesPerSec": total_bps,
+        "readBytesPerSec": read_bps,
+        "writeBytesPerSec": write_bps,
+        "readBytes": rchar,
+        "writeBytes": wchar,
+    }
+
+
+def pid_has_video_open(pid: int, device: str) -> bool:
+    if pid <= 0:
+        return False
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        for entry in fd_dir.iterdir():
+            try:
+                if os.readlink(entry) == device:
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def get_video_consumers(device: str, exclude_pid: int) -> list[str]:
+    consumers: set[str] = set()
+    my_pid = os.getpid()
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == exclude_pid or pid == my_pid:
+                continue
+            fd_dir = entry / "fd"
+            try:
+                for fd in fd_dir.iterdir():
+                    try:
+                        if os.readlink(fd) == device:
+                            comm = (entry / "comm").read_text(encoding="utf-8").strip()
+                            if comm:
+                                consumers.add(sanitize_text(comm, 32))
+                            break
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return sorted(consumers)[:6]
+
+
+def get_video_info(exclude_pid: int, device: str) -> dict[str, Any]:
+    exists = os.path.exists(device)
+    dev_name = os.path.basename(device)
+    sysfs = Path("/sys/devices/virtual/video4linux") / dev_name
+    fmt = ""
+    vstate = ""
+    if sysfs.is_dir():
+        try:
+            fmt = sanitize_text((sysfs / "format").read_text(encoding="utf-8"), 48)
+        except OSError:
+            pass
+        try:
+            vstate = sanitize_text((sysfs / "state").read_text(encoding="utf-8"), 24)
+        except OSError:
+            pass
+    consumers = get_video_consumers(device, exclude_pid) if exists else []
+    return {
+        "device": device,
+        "exists": exists,
+        "format": fmt,
+        "state": vstate,
+        "consumers": consumers,
+    }
+
+
+def extract_last_error(journal_output: str) -> str:
+    """Return the most useful recent error line from service logs."""
+    lines = [sanitize_text(l, 160) for l in journal_output.splitlines() if l.strip()]
+    error_patterns = (
+        "error:",
+        "connection reset",
+        "no devices detected",
+        "unauthorized",
+        "offline",
+        "recv error",
+        "is the app running",
+        "not found",
+        "failed to",
+        "connect failed",
+        "no v4l2",
+    )
+    for line in reversed(lines):
+        low = line.lower()
+        if any(p in low for p in error_patterns):
+            if "failed with result" in low:
+                continue
+            return re.sub(r"^error:\s*", "", line, flags=re.IGNORECASE)
+    return ""
+
+
+def get_last_error(service_name: str, service_active: str) -> str:
+    if service_active not in ("failed", "activating", "active"):
+        return ""
+    try:
+        res = run_cmd(
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                service_name,
+                "-n",
+                "16",
+                "--no-pager",
+                "-o",
+                "cat",
+            ],
+            timeout=2.5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return extract_last_error(res.stdout)
+
+
+class _Http10Connection(http.client.HTTPConnection):
+    """HTTP/1.0 client for classic DroidCam's minimal parser and DroidCam OBS alike."""
+
+    _http_vsn = 10
+    _http_vsn_str = "HTTP/1.0"
+
+
+def bracket_host(host: str) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _decode_proc_ipv4(hex_addr: str) -> str:
+    if len(hex_addr) != 8:
+        return ""
+    try:
+        raw = struct.pack("<I", int(hex_addr, 16))
+        return str(ipaddress.IPv4Address(raw))
+    except (ValueError, struct.error):
+        return ""
+
+
+def _decode_proc_ipv6(hex_addr: str) -> str:
+    if len(hex_addr) != 32:
+        return ""
+    try:
+        raw = b"".join(struct.pack("<I", int(hex_addr[i : i + 8], 16)) for i in range(0, 32, 8))
+        return str(ipaddress.IPv6Address(raw))
+    except (ValueError, struct.error):
+        return ""
+
+
+def _pid_socket_inodes(pid: int, proc_root: Path) -> set[str]:
+    inodes: set[str] = set()
+    fd_dir = proc_root / str(pid) / "fd"
+    try:
+        entries = list(fd_dir.iterdir())
+    except OSError:
+        return inodes
+    for entry in entries:
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        m = re.match(r"^socket:\[(\d+)\]$", target)
+        if m:
+            inodes.add(m.group(1))
+    return inodes
+
+
+def find_listen_peer_ip(
+    main_pid: int,
+    port: int,
+    proc_root: Path | str | None = None,
+) -> str:
+    """Find the phone's bare IP from droidcam-cli's established listen socket via /proc/net/tcp."""
+    if main_pid <= 0 or not (1 <= int(port) <= 65535):
+        return ""
+    root = Path(proc_root) if proc_root is not None else Path("/proc")
+    inodes = _pid_socket_inodes(main_pid, root)
+    if not inodes:
+        return ""
+
+    matches: list[str] = []
+    for table, is_v6 in (("tcp", False), ("tcp6", True)):
+        try:
+            lines = (root / "net" / table).read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "01":  # 01 = TCP_ESTABLISHED
+                continue
+            if parts[9] not in inodes:
+                continue
+            local_parts = parts[1].split(":")
+            if len(local_parts) != 2:
+                continue
+            try:
+                local_port = int(local_parts[1], 16)
+            except ValueError:
+                continue
+            if local_port != int(port):
+                continue
+            rem_ip_hex = parts[2].split(":")[0]
+            ip_str = _decode_proc_ipv6(rem_ip_hex) if is_v6 else _decode_proc_ipv4(rem_ip_hex)
+            if not ip_str:
+                continue
+            try:
+                addr = ipaddress.ip_address(ip_str)
+            except ValueError:
+                continue
+            if addr.is_unspecified:
+                continue
+            matches.append(ip_str)
+
+    if not matches:
+        return ""
+    for ip_str in matches:
+        if not ipaddress.ip_address(ip_str).is_loopback:
+            return ip_str
+    return matches[0]
+
+
+def phone_http_host(
+    cfg: dict[str, Any],
+    main_pid: int = 0,
+    proc_root: Path | str | None = None,
+) -> str:
+    """Return the host (IPv6 bracketed) to reach the phone HTTP port for the current mode, or ''."""
+    c = validate_config(cfg)
+    if c["mode"] == "adb":
+        return "127.0.0.1"
+    if c["mode"] == "ip" and c["host"]:
+        return bracket_host(c["host"])
+    if c["mode"] == "listen" and main_pid > 0:
+        peer = find_listen_peer_ip(main_pid, int(c["port"]), proc_root)
+        return bracket_host(peer) if peer else ""
+    return ""
+
+
+def phone_http(
+    method: str,
+    path: str,
+    cfg: dict[str, Any],
+    timeout: float = PHONE_HTTP_TIMEOUT,
+    main_pid: int = 0,
+) -> tuple[int, str]:
+    """One HTTP request on a fresh TCP connection to the phone. Returns (status, body)."""
+    if not HTTP_PATH_RE.match(path):
+        return 0, ""
+    host = phone_http_host(cfg, main_pid=main_pid)
+    if not host:
+        return 0, ""
+    port = int(validate_config(cfg)["port"])
+    conn = _Http10Connection(host, port, timeout=timeout)
+    try:
+        verb = method.upper()
+        conn.request(
+            verb,
+            path,
+            body="" if verb == "PUT" else None,
+            headers={"Connection": "close"},
+        )
+        resp = conn.getresponse()
+        body = resp.read(65536).decode("utf-8", errors="replace")
+        return int(resp.status), body
+    except (OSError, http.client.HTTPException):
+        return 0, ""
+    finally:
+        conn.close()
+
+
+def _to_float(value: Any, default: float = -1.0) -> float:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if f != f or f in (float("inf"), float("-inf")):
+        return default
+    return f
+
+
+def _to_int(value: Any, default: int = -1) -> int:
+    return int(_to_float(value, float(default)))
+
+
+def parse_camera_info_body(text: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if "zmValue" not in data and "led_on" not in data and "wbMode" not in data:
+        return None
+    return data
+
+
+def parse_camera_list(text: str) -> list[str]:
+    labels: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = sanitize_text(raw_line, 64)
+        if not line:
+            continue
+        m = re.match(r"^\d+\s*-\s*(.+)$", line)
+        label = m.group(1).strip() if m else line
+        labels.append(sanitize_text(label, 32))
+    return labels
+
+
+def parse_battery_body(text: str) -> int:
+    m = re.search(r"\d{1,3}", text or "")
+    if not m:
+        return -1
+    val = int(m.group(0))
+    return val if 0 <= val <= 100 else -1
+
+
+def parse_wb_mode(arg: str | None) -> int | None:
+    if arg is None:
+        return None
+    s = str(arg).strip().lower().replace("_", "-")
+    if s.isdigit():
+        idx = int(s)
+        return idx if 0 <= idx < len(WB_MODES) else None
+    mapping = {name: i for i, name in enumerate(WB_MODES)}
+    mapping.update(WB_MODE_ALIASES)
+    return mapping.get(s)
+
+
+def parse_focus_mode(arg: str | None) -> int | None:
+    if arg is None:
+        return None
+    s = str(arg).strip().lower().replace("_", "-")
+    if s.isdigit():
+        idx = int(s)
+        return idx if 0 <= idx < len(FOCUS_MODES) else None
+    mapping = {name: i for i, name in enumerate(FOCUS_MODES)}
+    mapping.update(FOCUS_MODE_ALIASES)
+    return mapping.get(s)
+
+
+def zoom_bounds(info: dict[str, Any] | None) -> tuple[float, float]:
+    if not info:
+        return 1.0, 7.0
+    lo = _to_float(info.get("zmMin"), 1.0)
+    hi = _to_float(info.get("zmMax"), lo)
+    if lo <= 0:
+        lo = 0.1
+    if hi < lo:
+        hi = lo
+    return lo, hi
+
+
+def default_camera_state() -> dict[str, Any]:
+    return {
+        "apiAvailable": False,
+        "proLocked": False,
+        "zoomValue": -1.0,
+        "zoomMin": 1.0,
+        "zoomMax": 1.0,
+        "torchAvailable": False,
+        "ledOn": False,
+        "aeLock": False,
+        "wbLock": False,
+        "wbLockAvailable": False,
+        "wbMode": -1,
+        "wbModeName": "",
+        "wbAvailable": False,
+        "focusMode": -1,
+        "micAvailable": False,
+        "audioMute": False,
+        "activeCamera": 0,
+        "cameraName": "",
+        "cameraCount": 0,
+        "battery": -1,
+        "batteryCharging": False,
+    }
+
+
+def collect_camera_state(
+    cfg: dict[str, Any],
+    service_running: bool,
+    now: float,
+    main_pid: int = 0,
+) -> dict[str, Any]:
+    """Gather DroidCam OBS HTTP state and cached battery without slowing status polls."""
+    cam = default_camera_state()
+    if not service_running or not phone_http_host(cfg, main_pid=main_pid):
+        return cam
+
+    service_name = cfg["serviceName"]
+    cache_file = phone_cache_path(service_name)
+    pcache = load_json_dict(cache_file)
+    dirty = False
+    cam["proLocked"] = bool(pcache.get("proLocked", False))
+
+    api_fail_ts = _to_float(pcache.get("apiFailTs", 0.0), 0.0)
+    info: dict[str, Any] | None = None
+    if now - api_fail_ts >= PHONE_API_NEG_CACHE_SEC:
+        status, text = phone_http("GET", "/v1/camera/info", cfg, timeout=PHONE_HTTP_TIMEOUT, main_pid=main_pid)
+        if status == 200:
+            info = parse_camera_info_body(text)
+        if info is not None or status in (550, 555):
+            cam["apiAvailable"] = True
+            if "apiFailTs" in pcache:
+                pcache.pop("apiFailTs", None)
+                dirty = True
+        else:
+            pcache["apiFailTs"] = now
+            dirty = True
+
+    if cam["apiAvailable"] and info is not None:
+        zm_value = _to_float(info.get("zmValue"), -1.0)
+        cam["zoomValue"] = round(zm_value, 3) if zm_value >= 0 else -1.0
+        cam["zoomMin"] = _to_float(info.get("zmMin"), 1.0)
+        cam["zoomMax"] = _to_float(info.get("zmMax"), 1.0)
+
+        led = _to_int(info.get("led_on"), -1)
+        cam["torchAvailable"] = led >= 0
+        cam["ledOn"] = led == 1
+
+        cam["aeLock"] = _to_int(info.get("aeLock"), 0) == 1
+
+        wb_lock = _to_int(info.get("wbLock"), -1)
+        cam["wbLockAvailable"] = wb_lock >= 0
+        cam["wbLock"] = wb_lock == 1
+
+        wb_mode = _to_int(info.get("wbMode"), -1)
+        cam["wbAvailable"] = 0 <= wb_mode < len(WB_MODES)
+        cam["wbMode"] = wb_mode if cam["wbAvailable"] else -1
+        cam["wbModeName"] = WB_MODES[wb_mode] if cam["wbAvailable"] else ""
+
+        cam["focusMode"] = _to_int(info.get("focusMode"), -1)
+
+        mute = _to_int(info.get("audioMute"), -1)
+        cam["micAvailable"] = mute in (0, 1)
+        cam["audioMute"] = mute == 1
+
+        cam["activeCamera"] = max(0, _to_int(info.get("active"), 0))
+
+        labels_raw = pcache.get("cameraList")
+        labels: list[str] = (
+            [str(x) for x in labels_raw] if isinstance(labels_raw, list) else []
+        )
+        cam_list_ts = _to_float(pcache.get("cameraListTs", 0.0), 0.0)
+        if (
+            not labels
+            or (now - cam_list_ts) >= CAMERA_LIST_CACHE_SEC
+            or cam["activeCamera"] >= len(labels)
+        ):
+            lstatus, ltext = phone_http(
+                "GET", "/v1/camera/camera_list", cfg, timeout=PHONE_HTTP_TIMEOUT, main_pid=main_pid
+            )
+            if lstatus == 200:
+                parsed = parse_camera_list(ltext)
+                if parsed:
+                    labels = parsed
+                    pcache["cameraList"] = labels
+                    pcache["cameraListTs"] = now
+                    dirty = True
+        cam["cameraCount"] = len(labels)
+        if 0 <= cam["activeCamera"] < len(labels):
+            cam["cameraName"] = sanitize_text(labels[cam["activeCamera"]], 32)
+
+    # Battery works on both classic DroidCam (GET /battery) and DroidCam OBS (/v1/phone/battery_info).
+    cached_batt = _to_int(pcache.get("battery"), -1)
+    battery_ts = _to_float(pcache.get("batteryTs", 0.0), 0.0)
+    battery_fail_ts = _to_float(pcache.get("batteryFailTs", 0.0), 0.0)
+    if cached_batt >= 0 and now - battery_ts < BATTERY_MAX_AGE_SEC:
+        cam["battery"] = cached_batt
+        cam["batteryCharging"] = bool(pcache.get("batteryCharging", False))
+
+    if (now - battery_ts) >= BATTERY_CACHE_SEC and (now - battery_fail_ts) >= PHONE_API_NEG_CACHE_SEC:
+        level = -1
+        charging = False
+        if cam["apiAvailable"]:
+            bstatus, btext = phone_http(
+                "GET", "/v1/phone/battery_info", cfg, timeout=PHONE_HTTP_TIMEOUT, main_pid=main_pid
+            )
+            if bstatus == 200:
+                try:
+                    bdata = json.loads(btext)
+                except json.JSONDecodeError:
+                    bdata = None
+                if isinstance(bdata, dict):
+                    lvl = _to_int(bdata.get("level"), -1)
+                    if 0 <= lvl <= 100:
+                        level = lvl
+                        charging = _to_int(bdata.get("state"), 0) > 0
+        if level < 0:
+            bstatus, btext = phone_http(
+                "GET", "/battery", cfg, timeout=PHONE_HTTP_TIMEOUT, main_pid=main_pid
+            )
+            if bstatus == 200:
+                level = parse_battery_body(btext)
+                charging = False
+
+        if level >= 0:
+            pcache["battery"] = level
+            pcache["batteryCharging"] = charging
+            pcache["batteryTs"] = now
+            pcache.pop("batteryFailTs", None)
+            cam["battery"] = level
+            cam["batteryCharging"] = charging
+        else:
+            pcache["batteryFailTs"] = now
+        dirty = True
+
+    if dirty:
+        write_json_atomic(cache_file, pcache)
+    return cam
+
+
+def get_flip_state(service_name: str, main_pid: int, cfg: dict[str, Any]) -> tuple[bool, bool]:
+    if main_pid > 0:
+        st = load_json_dict(flip_state_path(service_name))
+        if _to_int(st.get("pid"), -1) == main_pid and "hflip" in st and "vflip" in st:
+            return bool(st.get("hflip")), bool(st.get("vflip"))
+    return bool(cfg.get("hflip", False)), bool(cfg.get("vflip", False))
+
+
+def toggle_flip_state(service_name: str, main_pid: int, cfg: dict[str, Any], key: str) -> None:
+    hflip, vflip = get_flip_state(service_name, main_pid, cfg)
+    if key == "hflip":
+        hflip = not hflip
+    else:
+        vflip = not vflip
+    write_json_atomic(
+        flip_state_path(service_name),
+        {"pid": main_pid, "hflip": hflip, "vflip": vflip},
+    )
+
+
+def controls_fifo_ready(service_name: str) -> bool:
+    fifo = control_fifo_path(service_name)
+    try:
+        st = os.stat(fifo)
+        return stat.S_ISFIFO(st.st_mode)
+    except OSError:
+        return False
+
+
+def classify_overall(
+    service: dict[str, Any],
+    usb: dict[str, Any],
+    feed: dict[str, Any],
+    video: dict[str, Any],
+    last_error: str,
+    mode: str = "adb",
+) -> str:
+    active_state = service.get("activeState", "unknown")
+    if active_state == "failed":
+        return "error"
+    if active_state in ("inactive", "deactivating", "unknown"):
+        return "off"
+    if active_state in ("activating", "reloading"):
+        if mode == "adb" and usb.get("adbState") in ("unauthorized", "offline"):
+            return "error"
+        return "starting"
+    if not video.get("exists", False):
+        return "error"
+    if mode == "adb" and usb.get("adbState") in ("unauthorized", "offline", "missing"):
+        return "error"
+    if feed.get("active", False):
+        return "live"
+    if feed.get("measuring", False):
+        return "starting"
+    if mode == "adb" and usb.get("adbState") == "none":
+        return "no_feed"
+    if (mode == "adb" and not usb.get("tunnelForwarded", False)) or not feed.get("videoDeviceOpen", False):
+        if last_error:
+            return "error"
+        return "no_feed"
+    return "no_feed"
+
+
+def evaluate_stall_recovery(
+    cfg: dict[str, Any],
+    service: dict[str, Any],
+    usb: dict[str, Any],
+    feed: dict[str, Any],
+    overall: str,
+    state: dict[str, Any],
+    main_pid: int,
+    now: float,
+) -> tuple[bool, dict[str, Any], str]:
+    """Pure stall-recovery transition: returns (should_restart, new_state, reason).
+
+    Only triggers on sustained 0 B/s while the service is fully running and the phone
+    is reachable/authorized. Cooldown + rolling-window caps never fight systemd limits.
+    """
+    c = validate_config(cfg)
+    st = dict(state)
+    raw_attempts = st.get("attempts")
+    attempts: list[float] = []
+    if isinstance(raw_attempts, list):
+        for item in raw_attempts:
+            ts = _to_float(item, 0.0)
+            if ts > 0 and -60.0 <= (now - ts) <= STALL_WINDOW_SEC:
+                attempts.append(ts)
+    st["attempts"] = attempts
+
+    def finish(should_restart: bool, reason: str) -> tuple[bool, dict[str, Any], str]:
+        return should_restart, st, reason
+
+    if not c["autoRecover"]:
+        st["stallSince"] = 0.0
+        return finish(False, "disabled")
+    if c["mode"] not in STALL_RECOVERY_MODES:
+        st["stallSince"] = 0.0
+        return finish(False, "mode_not_supported")
+    if service.get("activeState") != "active" or service.get("subState") != "running":
+        st["stallSince"] = 0.0
+        return finish(False, "service_not_settled")
+    if overall != "no_feed" or feed.get("active", False) or feed.get("measuring", True):
+        st["stallSince"] = 0.0
+        return finish(False, "not_stalled")
+    if main_pid <= 0:
+        st["stallSince"] = 0.0
+        return finish(False, "no_pid")
+    if c["mode"] == "adb" and usb.get("adbState") != "device":
+        st["stallSince"] = 0.0
+        return finish(False, "phone_not_ready")
+    if c["mode"] == "ip" and not c["host"]:
+        st["stallSince"] = 0.0
+        return finish(False, "phone_not_ready")
+
+    prev_pid = int(st.get("pid", 0) or 0)
+    prev_stall = _to_float(st.get("stallSince"), 0.0)
+    if prev_pid != main_pid or prev_stall <= 0:
+        st["pid"] = main_pid
+        st["stallSince"] = now
+        return finish(False, "stall_timing_started")
+
+    stall_seconds = now - prev_stall
+    if stall_seconds < STALL_MIN_DURATION_SEC:
+        return finish(False, "stall_warming_up")
+
+    last_attempt_ts = _to_float(st.get("lastAttemptTs"), 0.0)
+    if last_attempt_ts > 0 and (now - last_attempt_ts) < STALL_COOLDOWN_SEC:
+        return finish(False, "cooldown")
+    if len(attempts) >= STALL_MAX_ATTEMPTS:
+        return finish(False, "attempt_cap")
+
+    st["attempts"] = attempts + [now]
+    st["lastAttemptTs"] = now
+    st["stallSince"] = 0.0
+    st["pid"] = 0
+    return finish(True, "restart")
+
+
+def maybe_auto_recover_stall(
+    cfg: dict[str, Any],
+    service: dict[str, Any],
+    usb: dict[str, Any],
+    feed: dict[str, Any],
+    overall: str,
+    main_pid: int,
+    now: float,
+) -> dict[str, Any]:
+    """Serialize stall-recovery checks across concurrent status polls and restart when due."""
+    service_name = cfg["serviceName"]
+    summary: dict[str, Any] = {
+        "enabled": bool(cfg.get("autoRecover", True)),
+        "action": "none",
+        "reason": "none",
+    }
+    try:
+        lock_fd = os.open(str(recovery_lock_path(service_name)), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return summary
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            summary["reason"] = "busy"
+            return summary
+
+        state_file = recovery_state_path(service_name)
+        prev_state = load_json_dict(state_file)
+        should_restart, new_state, reason = evaluate_stall_recovery(
+            cfg, service, usb, feed, overall, prev_state, main_pid, now
+        )
+        summary["reason"] = reason
+        stall_since = _to_float(new_state.get("stallSince"), 0.0)
+        summary["stallSeconds"] = max(0, int(now - stall_since)) if stall_since > 0 else 0
+        summary["attemptsInWindow"] = len(new_state.get("attempts", []))
+
+        if should_restart:
+            new_state["lastRc"] = None
+            write_json_atomic(state_file, new_state)
+            print(
+                f"Auto-recovering stalled DroidCam feed: restarting {service_name}",
+                file=sys.stderr,
+                flush=True,
+            )
+            try:
+                res = run_cmd(["systemctl", "--user", "restart", service_name], timeout=15.0)
+                new_state["lastRc"] = res.returncode
+                summary["action"] = "restart" if res.returncode == 0 else "restart_failed"
+            except (OSError, subprocess.TimeoutExpired):
+                new_state["lastRc"] = -1
+                summary["action"] = "restart_failed"
+            try:
+                state_cache_path(service_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if new_state != prev_state:
+            write_json_atomic(state_file, new_state)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+    return summary
+
+
+def collect_status(allow_start_daemon: bool = False) -> dict[str, Any]:
+    now = time.time()
+    cfg = load_config()
+    service_name = cfg["serviceName"]
+    video_dev = cfg["videoDevice"]
+    mode = cfg["mode"]
+
+    service = get_service_status(service_name)
+    service_running = service["activeState"] in ("active", "activating")
+    main_pid = service["mainPid"] if service_running else 0
+
+    if mode == "adb":
+        lsusb_seen, lsusb_label = get_lsusb_info()
+        usb = get_adb_info(cfg, allow_start_daemon=allow_start_daemon or service_running)
+        usb["lsusbSeen"] = lsusb_seen
+        usb["lsusbLabel"] = lsusb_label
+    else:
+        usb = {
+            "adbAvailable": True,
+            "adbState": "not_used",
+            "serial": "",
+            "model": "",
+            "tunnelForwarded": False,
+            "lsusbSeen": False,
+            "lsusbLabel": "",
+        }
+    usb["listenPeer"] = (
+        find_listen_peer_ip(main_pid, int(cfg["port"]))
+        if (mode == "listen" and main_pid > 0)
+        else ""
+    )
+
+    cache_file = state_cache_path(service_name)
+    cached = load_io_cache(cache_file) if service_running and main_pid > 0 else None
+    current_io = read_proc_io(main_pid) if service_running and main_pid > 0 else None
+    feed = compute_throughput(main_pid, now, current_io, cached)
+    feed["videoDeviceOpen"] = pid_has_video_open(main_pid, video_dev) if service_running else False
+    feed["controlsReady"] = service_running and controls_fifo_ready(service_name)
+
+    if service_running and main_pid > 0 and current_io is not None:
+        prev_ts = float(cached.get("ts", 0.0)) if cached else 0.0
+        prev_pid = int(cached.get("pid", -1)) if cached else -1
+        if prev_pid != main_pid or (now - prev_ts) >= MIN_SAMPLE_DT or (now - prev_ts) < 0:
+            save_io_cache(
+                cache_file,
+                {
+                    "pid": main_pid,
+                    "rchar": current_io[0],
+                    "wchar": current_io[1],
+                    "ts": now,
+                    "lastBps": feed["bytesPerSec"],
+                    "lastReadBps": feed["readBytesPerSec"],
+                    "lastWriteBps": feed["writeBytesPerSec"],
+                    "lastMeasuring": feed["measuring"],
+                },
+            )
+    elif not service_running:
+        try:
+            cache_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    video = get_video_info(main_pid, video_dev)
+    last_error = ""
+    if not feed["active"]:
+        last_error = get_last_error(service_name, service["activeState"])
+
+    overall = classify_overall(service, usb, feed, video, last_error, mode=mode)
+    feed["hflip"], feed["vflip"] = get_flip_state(
+        service_name, main_pid if service_running else 0, cfg
+    )
+    camera = collect_camera_state(
+        cfg, service_running, now, main_pid=main_pid if service_running else 0
+    )
+    try:
+        recovery = maybe_auto_recover_stall(
+            cfg, service, usb, feed, overall, main_pid if service_running else 0, now
+        )
+    except Exception:
+        recovery = {"enabled": bool(cfg.get("autoRecover", True)), "action": "none", "reason": "error"}
+    return {
+        "overall": overall,
+        "config": cfg,
+        "service": service,
+        "usb": usb,
+        "feed": feed,
+        "video": video,
+        "camera": camera,
+        "recovery": recovery,
+        "lastError": last_error,
+        "timestamp": now,
+    }
+
+
+def wait_for_adb_device(adb: str, preferred_serial: str = "", timeout_sec: float = 20.0) -> str:
+    """Start adb daemon and wait until an Android device is authorized and ready."""
+    run_cmd([adb, "start-server"], timeout=10.0)
+    deadline = time.monotonic() + timeout_sec
+    last_state = "none"
+    while time.monotonic() < deadline:
+        res = run_cmd([adb, "devices", "-l"], timeout=5.0)
+        info = parse_adb_devices(res.stdout, preferred_serial=preferred_serial)
+        last_state = info["adbState"]
+        if last_state == "device":
+            return info["serial"]
+        if last_state == "unauthorized":
+            print(
+                "Error: USB debugging unauthorized — tap Allow on your phone.",
+                file=sys.stderr,
+                flush=True,
+            )
+            sys.exit(2)
+        time.sleep(1.0)
+    if last_state == "offline":
+        print(
+            "Error: Android device is offline in ADB — reconnect the USB cable.",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif preferred_serial:
+        print(
+            f"Error: Device {preferred_serial} not detected via ADB.",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(
+            "Error: No devices detected via ADB — check USB cable and USB debugging.",
+            file=sys.stderr,
+            flush=True,
+        )
+    sys.exit(1)
+
+
+def open_control_fifo_as_stdin(fifo_path: Path) -> None:
+    """Create a fresh private FIFO and attach it read-write to fd 0 for live droidcam-cli controls."""
+    if fifo_path.exists() or fifo_path.is_symlink():
+        fifo_path.unlink()
+    os.mkfifo(fifo_path, 0o600)
+    os.chmod(fifo_path, 0o600)
+
+    # Opening O_RDWR keeps a writer reference alive so droidcam-cli never sees EOF.
+    fifo_fd = os.open(str(fifo_path), os.O_RDWR | os.O_NONBLOCK)
+    flags = fcntl.fcntl(fifo_fd, fcntl.F_GETFL)
+    fcntl.fcntl(fifo_fd, fcntl.F_SETFL, flags & ~os.O_NONBLOCK)
+    os.dup2(fifo_fd, 0)
+    if fifo_fd > 2:
+        os.close(fifo_fd)
+
+
+def cmd_run() -> int:
+    """Wrapper ExecStart for droidcam.service with ADB wait and live stdin FIFO."""
+    cfg = load_config()
+    cli = find_droidcam_cli()
+    if not cli:
+        print("Error: droidcam-cli not found.", file=sys.stderr, flush=True)
+        return 1
+    if not os.path.exists(cfg["videoDevice"]):
+        print(
+            f"Error: {cfg['videoDevice']} not found — is v4l2loopback loaded?",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
+
+    if cfg["mode"] == "adb":
+        adb = find_adb()
+        if not adb:
+            print(
+                "Error: adb not found (install android-tools or android-sdk-platform-tools).",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        serial = wait_for_adb_device(adb, preferred_serial=cfg["serial"], timeout_sec=20.0)
+        if serial and not cfg["serial"]:
+            cfg["serial"] = serial
+        fwd_args = [adb]
+        if serial:
+            fwd_args.extend(["-s", serial])
+        fwd_args.extend(["forward", "--remove", f"tcp:{cfg['port']}"])
+        run_cmd(fwd_args, timeout=3.0)
+
+    try:
+        args = build_droidcam_args(cli, cfg, enable_controls=True)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr, flush=True)
+        return 1
+
+    open_control_fifo_as_stdin(control_fifo_path(cfg["serviceName"]))
+    env = build_env(cfg)
+    os.execve(cli, args, env)
+    return 1
+
+
+def send_fifo_command(service_name: str, payload: bytes, settle: float = 0.0) -> tuple[int, str]:
+    if not controls_fifo_ready(service_name):
+        return 1, "Live controls unavailable — restart DroidCam to enable."
+    fifo = control_fifo_path(service_name)
+    try:
+        fd = os.open(str(fifo), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            return 1, "DroidCam is not listening for live controls."
+        return 1, f"Failed to open control channel ({exc.strerror})."
+    try:
+        os.write(fd, payload)
+    except OSError as exc:
+        return 1, f"Failed to send command ({exc.strerror})."
+    finally:
+        os.close(fd)
+    if settle > 0:
+        time.sleep(settle)
+    return 0, ""
+
+
+def _set_pro_locked(cfg: dict[str, Any], locked: bool) -> None:
+    cache_file = phone_cache_path(cfg["serviceName"])
+    pcache = load_json_dict(cache_file)
+    if bool(pcache.get("proLocked", False)) == locked:
+        return
+    pcache["proLocked"] = locked
+    write_json_atomic(cache_file, pcache)
+
+
+def put_phone_command(path: str, cfg: dict[str, Any], main_pid: int = 0) -> tuple[int, str, int]:
+    status, _body = phone_http("PUT", path, cfg, timeout=CMD_HTTP_TIMEOUT, main_pid=main_pid)
+    if 200 <= status < 300:
+        return 0, "", status
+    if status == 550:
+        return 1, PRO_REQUIRED_MSG, status
+    if status == 555:
+        return 1, STREAM_STOPPED_MSG, status
+    if status == 0:
+        return 1, HTTP_UNREACHABLE_MSG, status
+    return 1, f"Phone rejected '{path}' (HTTP {status})", status
+
+
+def run_http_command(
+    name: str,
+    arg: str | None,
+    cfg: dict[str, Any],
+    info: dict[str, Any] | None,
+    main_pid: int = 0,
+) -> tuple[int, str, int]:
+    """Run a command against the DroidCam OBS HTTP API. Returns (rc, error, http_status)."""
+    if name == "flash":
+        if info is not None and _to_int(info.get("led_on"), -1) < 0:
+            return (
+                1,
+                "Torch/flash is not available on the active camera (switch to the rear camera).",
+                200,
+            )
+        return put_phone_command("/v1/camera/torch_toggle", cfg, main_pid=main_pid)
+
+    if name == "autofocus":
+        return put_phone_command("/v1/camera/autofocus", cfg, main_pid=main_pid)
+
+    if name in ("zoom_in", "zoom_out", "zoom_reset", "zoom_to"):
+        if name != "zoom_reset" and (info is None or _to_float(info.get("zmValue"), -1.0) < 0):
+            return 1, "Zoom is not supported on this camera.", 200
+        lo, hi = zoom_bounds(info)
+        if name == "zoom_reset":
+            target = min(max(1.0, lo), hi)
+        elif name == "zoom_to":
+            try:
+                target = float(str(arg))
+            except (TypeError, ValueError):
+                return 2, f"Invalid zoom factor '{arg}' — expected a number.", 0
+            target = min(max(target, lo), hi)
+        else:
+            current = _to_float(info.get("zmValue"), 1.0) if info else 1.0
+            delta = ZOOM_STEP if name == "zoom_in" else -ZOOM_STEP
+            target = min(max(current + delta, lo), hi)
+        return put_phone_command(f"/v3/camera/zoom/{target:.2f}", cfg, main_pid=main_pid)
+
+    if name == "switch_camera":
+        active = max(0, _to_int(info.get("active"), 0)) if info else 0
+        count = 0
+        lstatus, ltext = phone_http(
+            "GET", "/v1/camera/camera_list", cfg, timeout=CMD_HTTP_TIMEOUT, main_pid=main_pid
+        )
+        if lstatus == 200:
+            count = len(parse_camera_list(ltext))
+        if count == 0:
+            cached_labels = load_json_dict(phone_cache_path(cfg["serviceName"])).get("cameraList")
+            if isinstance(cached_labels, list):
+                count = len(cached_labels)
+        if count == 1:
+            return 1, "Only one camera is available on this phone.", 200
+        next_idx = (active + 1) % count if count >= 2 else (1 if active == 0 else 0)
+        return put_phone_command(f"/v1/camera/active/{next_idx}", cfg, main_pid=main_pid)
+
+    if name == "exposure_lock":
+        return put_phone_command("/v1/camera/el_toggle", cfg, main_pid=main_pid)
+
+    if name == "wb_lock":
+        if info is not None and _to_int(info.get("wbLock"), -1) < 0:
+            return 1, "White-balance lock is not supported on this camera.", 200
+        return put_phone_command("/v1/camera/wbl_toggle", cfg, main_pid=main_pid)
+
+    if name == "mic_mute":
+        if info is not None and _to_int(info.get("audioMute"), -1) not in (0, 1):
+            return 1, "Microphone mute is not supported on this stream (enable audio with -a).", 200
+        return put_phone_command("/v1/camera/mic_toggle", cfg, main_pid=main_pid)
+
+    if name == "wb_mode" or name in WB_PRESET_COMMANDS:
+        mode_idx = WB_PRESET_COMMANDS[name] if name in WB_PRESET_COMMANDS else parse_wb_mode(arg)
+        if mode_idx is None:
+            return 2, f"Unknown white-balance mode '{arg}' (use 0-7 or {'/'.join(WB_MODES)}).", 0
+        if info is not None and _to_int(info.get("wbMode"), 0) < 0:
+            return 1, "White-balance presets are not supported on this camera.", 200
+        return put_phone_command(f"/v1/camera/wb_mode/{mode_idx}", cfg, main_pid=main_pid)
+
+    if name == "focus_mode":
+        mode_idx = parse_focus_mode(arg)
+        if mode_idx is None:
+            return 2, f"Unknown focus mode '{arg}' (use 0-3 or {'/'.join(FOCUS_MODES)}).", 0
+        return put_phone_command(f"/v1/camera/autofocus_mode/{mode_idx}", cfg, main_pid=main_pid)
+
+    return 2, f"Unsupported command '{name}'.", 0
+
+
+def _note_classic_api(cfg: dict[str, Any]) -> None:
+    cache_file = phone_cache_path(cfg["serviceName"])
+    pcache = load_json_dict(cache_file)
+    pcache["apiFailTs"] = time.time()
+    write_json_atomic(cache_file, pcache)
+
+
+def cmd_send(name: str, arg: str | None = None) -> int:
+    """Send a live camera control: HTTP API for DroidCam OBS, stdin FIFO for classic/local."""
+    if name not in ALL_COMMANDS:
+        valid = ", ".join(ALL_COMMANDS)
+        print(f"Error: unknown command '{name}' (valid: {valid})", file=sys.stderr)
+        return 2
+    if name in ("wb_mode", "focus_mode", "zoom_to") and arg is None:
+        print(f"Error: '{name}' requires an argument.", file=sys.stderr)
+        return 2
+
+    cfg = load_config()
+    service_name = cfg["serviceName"]
+
+    with command_lock(service_name):
+        service = get_service_status(service_name)
+        service_running = service["activeState"] in ("active", "activating")
+        main_pid = int(service.get("mainPid", 0) or 0)
+
+        # Mirror/Flip are local software flips inside droidcam-cli — always via stdin FIFO.
+        if name in ("hflip", "vflip"):
+            if not service_running:
+                print("Error: DroidCam service is not running — start DroidCam first.", file=sys.stderr)
+                return 1
+            rc, err = send_fifo_command(service_name, LIVE_COMMANDS[name])
+            if rc == 0:
+                toggle_flip_state(service_name, main_pid, cfg, name)
+            else:
+                print(f"Error: {err}", file=sys.stderr)
+            return rc
+
+        # Always probe HTTP fresh on commands (short timeout) so a recent classic probe
+        # can never misroute an OBS click after the phone app restarts.
+        info: dict[str, Any] | None = None
+        is_obs = False
+        if phone_http_host(cfg, main_pid=main_pid):
+            hstatus, htext = phone_http("GET", "/v1/camera/info", cfg, timeout=0.4, main_pid=main_pid)
+            if hstatus == 200:
+                info = parse_camera_info_body(htext)
+            is_obs = info is not None or hstatus in (550, 555)
+            if hstatus == 555:
+                print(f"Error: {STREAM_STOPPED_MSG}", file=sys.stderr)
+                return 1
+            if not is_obs:
+                _note_classic_api(cfg)
+
+        if is_obs:
+            rc, err, http_status = run_http_command(name, arg, cfg, info, main_pid=main_pid)
+            if http_status == 550:
+                _set_pro_locked(cfg, True)
+            elif rc == 0:
+                _set_pro_locked(cfg, False)
+            if rc != 0:
+                print(f"Error: {err}", file=sys.stderr)
+            return rc
+
+        # Classic DroidCam (or no HTTP remote): FIFO supports zoom/focus/flash only.
+        if name in HTTP_ONLY_COMMAND_SET:
+            print(
+                f"Error: '{name}' requires DroidCam OBS HTTP remote control "
+                "(classic DroidCam only exposes zoom/focus/flash/flips via droidcam-cli).",
+                file=sys.stderr,
+            )
+            return 1
+        if not service_running:
+            print("Error: DroidCam service is not running — start DroidCam first.", file=sys.stderr)
+            return 1
+        payload = LIVE_COMMANDS.get(name)
+        if payload is None:
+            print(f"Error: unsupported command '{name}'.", file=sys.stderr)
+            return 2
+        rc, err = send_fifo_command(service_name, payload, settle=FIFO_CMD_SETTLE_SEC)
+        if rc != 0:
+            print(f"Error: {err}", file=sys.stderr)
+        return rc
+
+
+def cmd_configure(json_arg: str) -> int:
+    """Validate and persist plugin settings for droidcam-ctl run."""
+    try:
+        raw = json.loads(json_arg)
+    except json.JSONDecodeError as exc:
+        print(f"Error: invalid JSON config: {exc}", file=sys.stderr)
+        return 2
+    if not isinstance(raw, dict):
+        print("Error: config must be a JSON object.", file=sys.stderr)
+        return 2
+    cfg = save_config(raw)
+    print(json.dumps(cfg))
+    return 0
+
+
+def service_unit_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "systemd" / "user"
+
+
+def service_unit_path(cfg: dict[str, Any]) -> Path:
+    return service_unit_dir() / validate_config(cfg)["serviceName"]
+
+
+def expected_exec_start() -> str:
+    python_bin = shutil.which("python3") or "/usr/bin/python3"
+    script_path = Path(__file__).resolve()
+    return f"ExecStart={python_bin} {script_path} run"
+
+
+def render_service_unit(cfg: dict[str, Any]) -> str:
+    return (
+        "[Unit]\n"
+        "Description=DroidCam CLI Autostart (DroidCam Controls for Omarchy)\n"
+        "After=sound.target\n"
+        "StartLimitIntervalSec=120\n"
+        "StartLimitBurst=6\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        'Environment="PATH=/opt/android-sdk/platform-tools:/usr/local/bin:/usr/bin:/bin"\n'
+        f"{expected_exec_start()}\n"
+        "Restart=on-failure\n"
+        "RestartSec=5s\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def _write_text_atomic(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _daemon_reload() -> None:
+    try:
+        run_cmd(["systemctl", "--user", "daemon-reload"], timeout=10.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def ensure_service_unit(cfg: dict[str, Any]) -> tuple[bool, str]:
+    """Ensure our systemd user unit exists and runs this checkout's droidcam-ctl.
+
+    Never clobbers a pre-existing unit that wasn't created by this plugin without
+    explicit `install-service` consent. Never restarts an already-running unit.
+    Returns (ready, error_message).
+    """
+    unit_file = service_unit_path(cfg)
+    expected_exec = expected_exec_start()
+    try:
+        exists = unit_file.exists()
+    except OSError as exc:
+        return False, f"Cannot stat {unit_file}: {exc.strerror}"
+
+    if not exists:
+        try:
+            _write_text_atomic(unit_file, render_service_unit(cfg))
+        except OSError as exc:
+            return False, f"Failed to create {unit_file}: {exc.strerror}"
+        _daemon_reload()
+        return True, ""
+
+    try:
+        text = unit_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, f"Cannot read {unit_file}: {exc.strerror}"
+
+    lines = text.splitlines()
+    exec_lines = [line for line in lines if line.startswith("ExecStart=")]
+    if len(exec_lines) == 1 and exec_lines[0] == expected_exec:
+        return True, ""
+
+    # Repair only our own wrapper's unit (e.g. after plugin folder rename/move),
+    # preserving every other line the user may have customized.
+    if exec_lines and all("droidcam-ctl" in line for line in exec_lines):
+        new_lines: list[str] = []
+        inserted = False
+        for line in lines:
+            if line.startswith("ExecStart="):
+                if not inserted:
+                    new_lines.append(expected_exec)
+                    inserted = True
+                continue
+            new_lines.append(line)
+        new_text = "\n".join(new_lines) + ("\n" if text.endswith("\n") else "")
+        try:
+            _write_text_atomic(unit_file, new_text)
+        except OSError as exc:
+            return False, f"Failed to update {unit_file}: {exc.strerror}"
+        _daemon_reload()
+        return True, ""
+
+    return (
+        False,
+        f"Existing systemd unit {unit_file} was not created by DroidCam Controls. "
+        "Move it aside, choose a different serviceName in widget settings, "
+        "or run 'droidcam-ctl install-service' explicitly to replace it.",
+    )
+
+
+def cmd_install_service() -> int:
+    """Install (explicit consent: overwrite/replace) a systemd user unit for this checkout."""
+    cfg = load_config()
+    unit_file = service_unit_path(cfg)
+    try:
+        _write_text_atomic(unit_file, render_service_unit(cfg))
+    except OSError as exc:
+        print(f"Error: failed to write {unit_file}: {exc.strerror}", file=sys.stderr)
+        return 1
+    _daemon_reload()
+    print(f"Installed {unit_file}")
+    return 0
+
+
+def cmd_systemctl(action: str) -> int:
+    cfg = load_config()
+    if action in ("start", "restart"):
+        ready, err = ensure_service_unit(cfg)
+        if not ready:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+    try:
+        res = run_cmd(["systemctl", "--user", action, cfg["serviceName"]], timeout=15.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Error: systemctl {action} failed: {exc}", file=sys.stderr)
+        return 1
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    return res.returncode
+
+
+def cmd_toggle() -> int:
+    cfg = load_config()
+    st = get_service_status(cfg["serviceName"])
+    if st["activeState"] in ("active", "activating", "reloading"):
+        return cmd_systemctl("stop")
+    return cmd_systemctl("start")
+
+
+def cmd_preview() -> int:
+    cfg = load_config()
+    dev = cfg["videoDevice"]
+    if not os.path.exists(dev):
+        print(f"Error: {dev} not found.", file=sys.stderr)
+        return 1
+    env = build_env(cfg)
+    mpv = shutil.which("mpv", path=env["PATH"])
+    ffplay = shutil.which("ffplay", path=env["PATH"])
+    if mpv:
+        cmd = [
+            mpv,
+            "--title=DroidCam Preview",
+            "--no-audio",
+            "--profile=low-latency",
+            "--untimed",
+            "--no-osc",
+            f"av://v4l2:{dev}",
+        ]
+    elif ffplay:
+        cmd = [
+            ffplay,
+            "-window_title",
+            "DroidCam Preview",
+            "-an",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            dev,
+        ]
+    else:
+        print("Error: neither mpv nor ffplay is installed.", file=sys.stderr)
+        return 1
+    subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "status":
+        allow_start = "--start-adb" in argv[2:]
+        print(json.dumps(collect_status(allow_start_daemon=allow_start)))
+        return 0
+    if cmd == "start":
+        return cmd_systemctl("start")
+    if cmd == "stop":
+        return cmd_systemctl("stop")
+    if cmd == "restart":
+        return cmd_systemctl("restart")
+    if cmd == "toggle":
+        return cmd_toggle()
+    if cmd == "preview":
+        return cmd_preview()
+    if cmd == "run":
+        return cmd_run()
+    if cmd == "cmd" and len(argv) >= 3:
+        return cmd_send(argv[2], argv[3] if len(argv) >= 4 else None)
+    if cmd == "configure" and len(argv) >= 3:
+        return cmd_configure(argv[2])
+    if cmd == "install-service":
+        return cmd_install_service()
+    print(
+        f"Usage: {os.path.basename(argv[0])} "
+        "[status [--start-adb]|start|stop|restart|toggle|preview|cmd <command> [arg]|configure <json>|install-service|run]",
+        file=sys.stderr,
+    )
+    print("Commands: " + ", ".join(ALL_COMMANDS), file=sys.stderr)
+    print("Arg commands: wb_mode <0-7|name>, focus_mode <0-3|name>, zoom_to <factor>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

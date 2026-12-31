@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.kjkta.droidcam",
+  "name": "DroidCam Controls",
+  "version": "1.3.0",
+  "author": "kjkta",
+  "license": "MIT",
+  "description": "Live camera controls and feed monitoring for DroidCam and DroidCam OBS from the Omarchy bar: zoom, focus, torch, flips, locks, white balance, camera switch, and throughput checks.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "DroidCam",
+    "description": "Start/stop DroidCam, verify live video throughput, and control zoom, focus, torch, mirror/flip — plus camera switch, AE/WB locks, mic mute, and white balance on DroidCam OBS (USB/ADB, Wi-Fi, or listen mode).",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "mode": "adb",
+      "host": "",
+      "port": 4747,
+      "serial": "",
+      "resolution": "1920x1080",
+      "audio": false,
+      "hflip": false,
+      "vflip": false,
+      "videoDevice": "/dev/video0",
+      "serviceName": "droidcam.service",
+      "autoRecover": true
+    },
+    "schema": [
+      {
+        "key": "mode",
+        "type": "enum",
+        "label": "Connection mode",
+        "options": ["adb", "ip", "listen", "ios"],
+        "defaultValue": "adb",
+        "description": "adb = Android USB, ip = Wi-Fi/LAN host, listen = phone connects to this PC, ios = iPhone USB (usbmuxd)."
+      },
+      {
+        "key": "host",
+        "type": "string",
+        "label": "Phone IP / hostname",
+        "defaultValue": "",
+        "description": "Required only when connection mode is ip."
+      },
+      {
+        "key": "port",
+        "type": "integer",
+        "label": "Port",
+        "min": 1,
+        "max": 65535,
+        "step": 1,
+        "defaultValue": 4747
+      },
+      {
+        "key": "serial",
+        "type": "string",
+        "label": "Android serial",
+        "defaultValue": "",
+        "description": "Optional ADB serial number (ANDROID_SERIAL) when multiple devices are connected."
+      },
+      {
+        "key": "resolution",
+        "type": "enum",
+        "label": "Resolution",
+        "options": ["640x480", "1280x720", "1920x1080"],
+        "defaultValue": "1920x1080",
+        "description": "Video size passed via -size=WxH. Classic free DroidCam may cap resolution on the phone side."
+      },
+      {
+        "key": "audio",
+        "type": "boolean",
+        "label": "Enable audio (-a)",
+        "defaultValue": false,
+        "description": "Forward phone microphone audio (requires ALSA loopback / snd_aloop)."
+      },
+      {
+        "key": "autoRecover",
+        "type": "boolean",
+        "label": "Auto-recover stalled feed",
+        "defaultValue": true,
+        "description": "In adb/ip modes, restart the user service after 45s of sustained 0 B/s while the phone is connected (5 min cooldown, max 3 per 30 min)."
+      },
+      {
+        "key": "hflip",
+        "type": "boolean",
+        "label": "Start mirrored (-hflip)",
+        "defaultValue": false
+      },
+      {
+        "key": "vflip",
+        "type": "boolean",
+        "label": "Start flipped vertically (-vflip)",
+        "defaultValue": false
+      },
+      {
+        "key": "videoDevice",
+        "type": "string",
+        "label": "Virtual camera device",
+        "defaultValue": "/dev/video0",
+        "description": "v4l2loopback device path passed via -dev=PATH."
+      },
+      {
+        "key": "serviceName",
+        "type": "string",
+        "label": "Systemd user service",
+        "defaultValue": "droidcam.service",
+        "description": "User systemd unit name controlled by this widget. Created automatically on first start."
+      }
+    ]
+  }
+}
